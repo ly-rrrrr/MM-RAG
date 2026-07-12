@@ -7,6 +7,8 @@ from app.models.db import Document, DocumentChunk, KnowledgeBase, DocumentStatus
 from app.db.session import AsyncSessionLocal
 from app.db.vector_store import VectorStore
 from app.services.embedding import EmbeddingService
+from app.services.chunking import build_chunks
+from app.services.indexing import sha256_file
 from app.core.config import settings
 from app.core.logger import logger
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -129,100 +131,83 @@ def _sync_process_doc(doc_id: int):
             return False, "文档解析结果为空"
 
         # 2. 分块 — 按文档类型路由（Markdown → 标题层级切分，其他 → block-aware 切分）
-        is_md = doc.file_type.lower() == "md"
-        if not is_md:
-            is_md = _is_markdown_content(parsed.full_text)
-
-        md_heading_metas = []
-
-        if is_md:
-            # Markdown：按标题层级切分，保留标题元数据
-            raw_text = parsed.full_text
-            if not raw_text.strip():
-                return False, "文档内容为空"
-            md_result = _chunk_markdown(raw_text)
-            all_chunks = [(content, 1, "markdown") for content, _ in md_result]
-            md_heading_metas = [meta for _, meta in md_result]
-            logger.info(f"[线程池] Markdown 文档 [{doc_id}]，按标题切分为 {len(all_chunks)} 块")
-        else:
-            # 非 Markdown：block-aware 分块（表格/OCR 原子 chunk，纯文本递归切分）
-            splitter = RecursiveCharacterTextSplitter(
-                chunk_size=settings.CHUNK_SIZE,
-                chunk_overlap=settings.CHUNK_OVERLAP,
-                separators=["\n\n", "\n", "。", "！", "？", ".", "!", "?", " ", ""],
-            )
-
-            all_chunks = []  # (content, page_num, source_type)
-            for page in parsed.pages:
-                if page.blocks:
-                    # 新解析器：按 ContentBlock 类型差异化处理
-                    for block in page.blocks:
-                        if not block.content.strip():
-                            continue
-                        if block.type == "table":
-                            # 表格作为原子 chunk，不跨表切分
-                            all_chunks.append((block.content.strip(), page.page_num, "table"))
-                        elif block.type == "image_text":
-                            # OCR 文字作为原子 chunk
-                            all_chunks.append((block.content.strip(), page.page_num, "image_text"))
-                        else:
-                            # 纯文本：正常递归切分
-                            splits = splitter.split_text(block.content)
-                            for split in splits:
-                                if split.strip():
-                                    all_chunks.append((split.strip(), page.page_num, "text"))
-                else:
-                    # 旧解析器（无 blocks，向后兼容）
-                    if not page.content.strip():
-                        continue
-                    splits = splitter.split_text(page.content)
-                    for split in splits:
-                        if split.strip():
-                            all_chunks.append((split.strip(), page.page_num, "text"))
-
-        if not all_chunks:
+        parent_chunks, child_chunks = build_chunks(parsed, doc.file_type, settings)
+        if not child_chunks:
             return False, "文档分块结果为空"
 
-        logger.info(f"[线程池] 文档 [{doc_id}] 分块完成，共 {len(all_chunks)} 块")
+        logger.info(
+            f"[线程池] 文档 [{doc_id}] 分块完成，parent={len(parent_chunks)} child={len(child_chunks)} "
+            f"strategy={settings.CHUNK_STRATEGY}"
+        )
 
-        # 3. 向量化
-        texts = [c[0] for c in all_chunks]
+        # 3. 向量化：只对子 chunk 计算 embedding，parent chunk 仅作为生成上下文存储
+        texts = [c.content for c in child_chunks]
         embeddings = EmbeddingService.embed_texts(texts)
 
-        # 4. 构建 ChromaDB 数据
+        # 4. 先写 parent chunks，flush 后 child 才能引用 parent_id
+        parent_id_map = {}
+        for parent in parent_chunks:
+            parent_chroma_id = f"doc{doc_id}_parent{parent.chunk_index}_{_uuid.uuid4().hex[:8]}"
+            parent_row = DocumentChunk(
+                doc_id=doc_id,
+                kb_id=doc.kb_id,
+                chroma_id=parent_chroma_id,
+                content=parent.content,
+                chunk_index=parent.chunk_index,
+                page_num=parent.page_num,
+                token_count=len(parent.content),
+                parent_id=None,
+                chunk_level="parent",
+                chunk_hash=parent.chunk_hash,
+                source_type=parent.source_type,
+                pipeline_version=settings.PIPELINE_VERSION,
+                embedding_model=settings.EMBEDDING_MODEL,
+            )
+            session.add(parent_row)
+            session.flush()
+            parent_id_map[parent.chunk_index] = parent_row.id
+
+        # 5. 构建 ChromaDB 数据，只有 child chunks 进入向量库
         chroma_ids = []
         chroma_metadatas = []
         db_chunks = []
 
-        for i, ((content, page_num, source_type), embedding) in enumerate(zip(all_chunks, embeddings)):
-            chroma_id = f"doc{doc_id}_chunk{i}_{_uuid.uuid4().hex[:8]}"
+        for i, (chunk, embedding) in enumerate(zip(child_chunks, embeddings)):
+            chroma_id = f"doc{doc_id}_child{i}_{_uuid.uuid4().hex[:8]}"
+            parent_id = parent_id_map.get(chunk.parent_index)
             chroma_ids.append(chroma_id)
-            chroma_metadatas.append({
+            metadata = {
                 "doc_id": doc_id,
                 "kb_id": doc.kb_id,
                 "filename": doc.filename,
                 "file_type": doc.file_type,
-                "page_num": page_num or 0,
+                "page_num": chunk.page_num or 0,
                 "chunk_index": i,
-                "source_type": source_type,
+                "source_type": chunk.source_type,
+                "chunk_level": "child",
+                "parent_id": parent_id or 0,
+                "chunk_hash": chunk.chunk_hash,
                 "tags": doc.tags or "",
-            })
-            # Markdown：合并标题层级元数据（h1/h2/h3/h4）
-            if is_md and i < len(md_heading_metas):
-                chroma_metadatas[-1].update({
-                    k: v for k, v in md_heading_metas[i].items() if v
-                })
+            }
+            metadata.update({k: v for k, v in chunk.metadata.items() if v})
+            chroma_metadatas.append(metadata)
             db_chunks.append(DocumentChunk(
                 doc_id=doc_id,
                 kb_id=doc.kb_id,
                 chroma_id=chroma_id,
-                content=content,
+                content=chunk.content,
                 chunk_index=i,
-                page_num=page_num,
-                token_count=len(content),
+                page_num=chunk.page_num,
+                token_count=len(chunk.content),
+                parent_id=parent_id,
+                chunk_level="child",
+                chunk_hash=chunk.chunk_hash,
+                source_type=chunk.source_type,
+                pipeline_version=settings.PIPELINE_VERSION,
+                embedding_model=settings.EMBEDDING_MODEL,
             ))
 
-        # 5. 写入 ChromaDB
+        # 6. 写入 ChromaDB
         VectorStore.add_documents(
             kb_id=doc.kb_id,
             ids=chroma_ids,
@@ -231,13 +216,16 @@ def _sync_process_doc(doc_id: int):
             metadatas=chroma_metadatas,
         )
 
-        # 6. 写入 MySQL chunks
+        # 7. 写入 MySQL child chunks
         for chunk in db_chunks:
             session.add(chunk)
 
-        # 更新文档状态
+        doc.file_hash = doc.file_hash or sha256_file(doc.file_path)
+        doc.parser_version = "parser-v1"
+        doc.chunk_strategy = settings.CHUNK_STRATEGY
+        doc.pipeline_version = settings.PIPELINE_VERSION
         doc.status = DocumentStatus.completed
-        doc.chunk_count = len(all_chunks)
+        doc.chunk_count = len(child_chunks)
 
         # 更新知识库文档数
         kb = session.execute(
@@ -247,8 +235,8 @@ def _sync_process_doc(doc_id: int):
             kb.doc_count = (kb.doc_count or 0) + 1
 
         session.commit()
-        logger.info(f"[线程池] 文档 [{doc_id}] 处理完成，{len(all_chunks)} 个向量已入库")
-        return True, len(all_chunks)
+        logger.info(f"[线程池] 文档 [{doc_id}] 处理完成，{len(child_chunks)} 个子向量已入库")
+        return True, len(child_chunks)
 
     except Exception as e:
         session.rollback()

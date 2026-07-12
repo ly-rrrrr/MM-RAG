@@ -72,8 +72,24 @@ class Settings(BaseSettings):
     EMBEDDING_PROVIDER: str = "local"
     EMBEDDING_MODEL: str = "BAAI/bge-m3"
     OPENAI_EMBEDDING_MODEL: str = "text-embedding-3-small"
+    EMBEDDING_TRUST_REMOTE_CODE: bool = False
     # 推理设备（仅支持 CPU）
     EMBEDDING_DEVICE: str = "cpu"
+
+    # Provider 工厂配置（默认保持当前实现）
+    LLM_PROVIDER: str = "openai"
+    AIHUBMIX_API_KEY: Optional[str] = None
+    AIHUBMIX_BASE_URL: str = "https://aihubmix.com/v1"
+    AIHUBMIX_MODEL: str = "gpt-4o"
+    RERANK_PROVIDER: str = "local_bge"
+    OCR_PROVIDER: str = "rapidocr"
+    OCR_MODEL: str = ""
+    VLM_CAPTION_ENABLED: bool = False
+    VLM_CAPTION_PROVIDER: str = "openai_compatible"
+    VLM_CAPTION_MODEL: str = "Qwen/Qwen2.5-VL-32B-Instruct"
+    VLM_CAPTION_BASE_URL: Optional[str] = None
+    VLM_CAPTION_API_KEY: Optional[str] = None
+    VLM_CAPTION_PROMPT: str = "请用中文概括这张图片中的关键信息，重点描述文字、表格、图示关系和可用于知识库问答的事实。"
 
     # 大模型
     DEFAULT_LLM_PROVIDER: str = "openai"
@@ -81,6 +97,9 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: Optional[str] = None
     OPENAI_BASE_URL: str = "https://xiaoai.com/v1"
     OPENAI_MODEL: str = "gpt-4o"
+    HTTP_PROXY: Optional[str] = None
+    HTTPS_PROXY: Optional[str] = None
+    ALL_PROXY: Optional[str] = None
 
     DEEPSEEK_API_KEY: Optional[str] = None
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com/v1"
@@ -113,11 +132,26 @@ class Settings(BaseSettings):
     # 分块
     CHUNK_SIZE: int = 512
     CHUNK_OVERLAP: int = 80
+    CHUNK_STRATEGY: str = "recursive"
+    PARENT_CHUNK_SIZE: int = 1500
+    PARENT_CHUNK_OVERLAP: int = 150
+    CHILD_CHUNK_SIZE: int = 350
+    CHILD_CHUNK_OVERLAP: int = 60
+
+    # 索引版本：解析、切分、Embedding 策略变化时应更新
+    PIPELINE_VERSION: str = "baseline-v1"
+    INDEX_MODE: str = "full"
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
 
 settings = Settings()
+
+for proxy_name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+    proxy_value = getattr(settings, proxy_name)
+    if proxy_value:
+        os.environ[proxy_name] = proxy_value
+        os.environ[proxy_name.lower()] = proxy_value
 
 # 确保必要目录存在
 os.makedirs(settings.UPLOAD_DIR, exist_ok=True)

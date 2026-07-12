@@ -20,11 +20,13 @@ env/
 chroma_db/
 uploads/
 logs/
+/models/
 *.log
 
 # 前端依赖（不提交，通过 package.json 安装）
 node_modules/
 frontend/node_modules/
+frontend/dist/
 frontend/package-lock.json
 .dbg/
 debug-*.md
@@ -56,3 +58,5 @@ _read_docx2.py
 #RAGAS评估文件
 tests/evaluation/eval_report.md
 tests/evaluation/baseline.json
+tests/evaluation/retrievalVersionReport/
+tests/evaluation/retrievalCode/eval_dataset_no_gt.json

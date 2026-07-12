@@ -244,15 +244,27 @@ async function sendMessage() {
       }),
     })
 
+    if (!res.ok) {
+      throw new Error(await res.text() || `HTTP ${res.status}`)
+    }
+    if (!res.body) {
+      throw new Error('浏览器未收到流式响应体')
+    }
+
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
+    let buffer = ''
 
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
-      const lines = decoder.decode(value).split('\n')
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue
+      buffer += decoder.decode(value, { stream: true })
+      const events = buffer.split('\n\n')
+      buffer = events.pop() || ''
+
+      for (const event of events) {
+        const line = event.split('\n').find(line => line.startsWith('data: '))
+        if (!line) continue
         const data = JSON.parse(line.slice(6))
         if (data.type === 'chunk') {
           streamBuffer.value += data.content
@@ -268,7 +280,7 @@ async function sendMessage() {
           })
           streamBuffer.value = ''
         } else if (data.type === 'error') {
-          ElMessage.error(data.message)
+          throw new Error(data.message)
         }
       }
     }

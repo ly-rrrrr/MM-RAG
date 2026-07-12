@@ -1,5 +1,6 @@
 import os
 import uuid
+import hashlib
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
@@ -40,12 +41,6 @@ async def upload_document(
             raise HTTPException(status_code=403, detail="无权向该知识库上传文档")
 
     # 同知识库内不允许重复文件名
-    existing = await db.execute(
-        select(Document).where(Document.kb_id == kb_id, Document.filename == file.filename)
-    )
-    if existing.scalar_one_or_none():
-        raise HTTPException(status_code=409, detail=f"知识库内已存在同名文件「{file.filename}」")
-
     # 校验文件类型
     ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
     is_image = ext in ALLOWED_IMAGE_TYPES
@@ -59,6 +54,26 @@ async def upload_document(
     # 读取文件内容
     content = await file.read()
     content_size = len(content)
+    file_hash = hashlib.sha256(content).hexdigest()
+
+    # 增量索引基础能力：同一知识库内相同内容不重复解析、切块和向量化。
+    same_hash_result = await db.execute(
+        select(Document).where(
+            Document.kb_id == kb_id,
+            Document.file_hash == file_hash,
+            Document.status.in_([DocumentStatus.processing, DocumentStatus.completed]),
+        )
+    )
+    same_hash_doc = same_hash_result.scalar_one_or_none()
+    if same_hash_doc:
+        return Resp(data=DocumentOut.model_validate(same_hash_doc), message="相同内容已存在，已跳过重复入库")
+
+    # 同名但内容不同仍然拒绝，避免当前版本在无更新事务时误覆盖索引。
+    existing = await db.execute(
+        select(Document).where(Document.kb_id == kb_id, Document.filename == file.filename)
+    )
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"知识库内已存在同名文件「{file.filename}」")
 
     # 校验文件大小（图片/语音使用各自的限制）
     if is_audio:
@@ -87,6 +102,10 @@ async def upload_document(
         file_type=ext,
         file_size=len(content),
         tags=tags,
+        file_hash=file_hash,
+        parser_version="parser-v1",
+        chunk_strategy=settings.CHUNK_STRATEGY,
+        pipeline_version=settings.PIPELINE_VERSION,
         status=DocumentStatus.processing,
     )
     db.add(doc)

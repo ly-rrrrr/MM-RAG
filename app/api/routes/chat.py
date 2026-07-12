@@ -261,6 +261,7 @@ async def _stream_response(body, session, context, sources, messages, db):
         yield f"data: {json.dumps({'type': 'done', 'message_id': assistant_msg.id}, ensure_ascii=False)}\n\n"
         logger.info(f"Chat流式请求完成 | 总耗时={(time.perf_counter()-t_llm)*1000:.1f}ms")
     except Exception as e:
+        logger.exception(f"Chat stream failed | session_id={body.session_id} | provider={session.llm_provider}")
         yield f"data: {json.dumps({'type': 'error', 'message': str(e)}, ensure_ascii=False)}\n\n"
 
 

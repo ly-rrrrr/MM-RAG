@@ -1,6 +1,6 @@
 from typing import List, Optional, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from app.db.vector_store import VectorStore
 from app.models.db import DocumentChunk, Document
 from app.models.schemas import SearchResult
@@ -199,6 +199,8 @@ class RetrievalService:
         else:
             results = _build_results(coarse_ids[:top_k], combined_scores, score_threshold, vec_docs, fallback_map)
 
+        results = await _expand_parent_results(results, db)
+
         logger.debug(f"检索完成: kb={kb_id}, query={query[:30]}, 命中={len(results)}")
         return results
 
@@ -228,8 +230,52 @@ def _build_results(
             content=info["text"],
             score=round(score, 4),
             tags=meta.get("tags") or None,
+            parent_id=meta.get("parent_id") or None,
+            chunk_level=meta.get("chunk_level") or "child",
+            source_type=meta.get("source_type") or None,
         ))
     return results
+
+
+async def _expand_parent_results(results: List[SearchResult], db: AsyncSession) -> List[SearchResult]:
+    """父子分块回填：用 child 做召回，用 parent 作为最终上下文。"""
+    if settings.CHUNK_STRATEGY != "parent_child" or db is None or not results:
+        return results
+
+    parent_ids = [r.parent_id for r in results if r.parent_id]
+    if not parent_ids:
+        return results
+
+    try:
+        result = await db.execute(
+            select(DocumentChunk)
+            .where(DocumentChunk.id.in_(parent_ids), DocumentChunk.chunk_level == "parent")
+        )
+        parents = {row.id: row for row in result.scalars().all()}
+        expanded: List[SearchResult] = []
+        seen_parent_ids = set()
+
+        for item in results:
+            parent = parents.get(item.parent_id)
+            if not parent:
+                expanded.append(item)
+                continue
+            if parent.id in seen_parent_ids:
+                continue
+            seen_parent_ids.add(parent.id)
+            expanded.append(item.model_copy(update={
+                "content": parent.content,
+                "chunk_index": parent.chunk_index,
+                "page_num": parent.page_num or item.page_num,
+                "chunk_level": "parent",
+                "source_type": parent.source_type or item.source_type,
+            }))
+
+        logger.debug(f"父子分块回填: child_hits={len(results)} parent_contexts={len(expanded)}")
+        return expanded
+    except Exception as e:
+        logger.warning(f"父子分块回填失败，降级使用 child chunk: {e}")
+        return results
 
 
 async def _bm25_search(
@@ -279,6 +325,7 @@ async def _get_bm25_corpus(kb_id: int, db: AsyncSession):
     result = await db.execute(
         select(DocumentChunk.chroma_id, DocumentChunk.content)
         .where(DocumentChunk.kb_id == kb_id)
+        .where(or_(DocumentChunk.chunk_level.is_(None), DocumentChunk.chunk_level != "parent"))
     )
     rows = result.all()
     db_ms = (time.perf_counter() - t_db) * 1000
@@ -311,6 +358,9 @@ async def _batch_lookup_chunks(
                 DocumentChunk.doc_id,
                 DocumentChunk.chunk_index,
                 DocumentChunk.page_num,
+                DocumentChunk.parent_id,
+                DocumentChunk.chunk_level,
+                DocumentChunk.source_type,
                 Document.filename,
                 Document.file_type,
                 Document.tags,
@@ -329,6 +379,9 @@ async def _batch_lookup_chunks(
                     "file_type": row.file_type or "",
                     "chunk_index": row.chunk_index or 0,
                     "page_num": row.page_num,
+                    "parent_id": row.parent_id,
+                    "chunk_level": row.chunk_level or "child",
+                    "source_type": row.source_type,
                     "tags": row.tags or "",
                 },
             }

@@ -156,6 +156,10 @@ class Document(Base):
     error_msg = Column(Text, nullable=True)
     chunk_count = Column(Integer, default=0)
     tags = Column(String(512), nullable=True)
+    file_hash = Column(String(64), nullable=True, index=True)
+    parser_version = Column(String(64), nullable=True)
+    chunk_strategy = Column(String(64), nullable=True)
+    pipeline_version = Column(String(64), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -174,6 +178,12 @@ class DocumentChunk(Base):
     chunk_index = Column(Integer, default=0)
     page_num = Column(Integer, nullable=True)
     token_count = Column(Integer, default=0)
+    parent_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="CASCADE"), nullable=True)
+    chunk_level = Column(String(16), default="child", index=True)
+    chunk_hash = Column(String(64), nullable=True, index=True)
+    source_type = Column(String(32), nullable=True)
+    pipeline_version = Column(String(64), nullable=True)
+    embedding_model = Column(String(128), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
     document = relationship("Document", back_populates="chunks")

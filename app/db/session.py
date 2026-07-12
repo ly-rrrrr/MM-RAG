@@ -35,6 +35,13 @@ async def get_db() -> AsyncSession:
             raise
 
 
+async def _ensure_column(conn, table: str, column: str, ddl: str):
+    """轻量列迁移：兼容当前 create_all 初始化方式，避免手动改表。"""
+    result = await conn.execute(text(f"SHOW COLUMNS FROM {table} LIKE '{column}'"))
+    if result.first() is None:
+        await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {ddl}"))
+
+
 async def init_db():
     """初始化数据库表，并执行必要的列迁移"""
     async with async_engine.begin() as conn:
@@ -47,6 +54,18 @@ async def init_db():
         - 如果表已经存在，则 不会重复创建 （安全操作）
         '''
         await conn.run_sync(Base.metadata.create_all)
+
+        # MM-RAG 扩展字段：文档哈希、父子分块与索引版本信息。
+        await _ensure_column(conn, "documents", "file_hash", "file_hash VARCHAR(64) NULL")
+        await _ensure_column(conn, "documents", "parser_version", "parser_version VARCHAR(64) NULL")
+        await _ensure_column(conn, "documents", "chunk_strategy", "chunk_strategy VARCHAR(64) NULL")
+        await _ensure_column(conn, "documents", "pipeline_version", "pipeline_version VARCHAR(64) NULL")
+        await _ensure_column(conn, "document_chunks", "parent_id", "parent_id INT NULL")
+        await _ensure_column(conn, "document_chunks", "chunk_level", "chunk_level VARCHAR(16) NULL DEFAULT 'child'")
+        await _ensure_column(conn, "document_chunks", "chunk_hash", "chunk_hash VARCHAR(64) NULL")
+        await _ensure_column(conn, "document_chunks", "source_type", "source_type VARCHAR(32) NULL")
+        await _ensure_column(conn, "document_chunks", "pipeline_version", "pipeline_version VARCHAR(64) NULL")
+        await _ensure_column(conn, "document_chunks", "embedding_model", "embedding_model VARCHAR(128) NULL")
 
     # 初始化 admin 超级管理员账号
     await _init_admin_user()

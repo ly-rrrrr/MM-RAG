@@ -186,6 +186,9 @@ class SearchResult(BaseModel):
     content: str = Field(..., description="文档内容")
     score: float = Field(..., description="文档分数")
     tags: Optional[str] = Field(None, description="文档标签")
+    parent_id: Optional[int] = Field(None, description="父分块ID")
+    chunk_level: Optional[str] = Field(None, description="分块层级")
+    source_type: Optional[str] = Field(None, description="来源类型")
 
 
 class SearchResponse(BaseModel):

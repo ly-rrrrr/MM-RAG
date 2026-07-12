@@ -185,6 +185,8 @@ async def _openai_chat_stream(provider: str, model: Optional[str], messages: Lis
     api_ms = (time.perf_counter() - t_api) * 1000
     logger.debug(f"LLM-OpenAI-Stream 首次响应: {api_ms:.1f}ms | provider={provider} | model={model}")
     async for chunk in stream:
+        if not chunk.choices:
+            continue
         delta = chunk.choices[0].delta.content
         if delta:
             yield delta
