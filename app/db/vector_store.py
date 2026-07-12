@@ -84,6 +84,14 @@ class VectorStore:
         collection = cls.get_collection(kb_id)
         collection.delete(where={"doc_id": doc_id})
 
+    @classmethod
+    def delete_by_ids(cls, kb_id: int, ids: List[str]):
+        """按 Chroma ID 局部删除向量，用于增量索引热更新。"""
+        if not ids:
+            return
+        collection = cls.get_collection(kb_id)
+        collection.delete(ids=ids)
+
     # 删除集合
     @classmethod
     def delete_collection(cls, kb_id: int):

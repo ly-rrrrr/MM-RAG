@@ -39,6 +39,9 @@ export const docsApi = {
   upload: (formData) => http.post('/docs/upload', formData, {
     headers: { 'Content-Type': 'multipart/form-data' }
   }),
+  updateFile: (id, formData) => http.put(`/docs/${id}/file`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' }
+  }),
   delete: (id) => http.delete(`/docs/${id}`),
   reprocess: (id) => http.post(`/docs/${id}/reprocess`),
 }

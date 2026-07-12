@@ -50,11 +50,20 @@
       <el-table-column prop="created_at" label="上传时间" width="160">
         <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="200" fixed="right">
+      <el-table-column label="操作" width="250" fixed="right">
         <template #default="{ row }">
           <el-button v-if="isImage(row.file_type)" size="small" type="primary" link @click="previewImage(row)">
             预览
           </el-button>
+          <el-upload
+            class="inline-upload"
+            :show-file-list="false"
+            :before-upload="(file) => beforeUpdateUpload(file, row)"
+            :http-request="(options) => handleUpdateUpload(options, row)"
+            :accept="`.${row.file_type}`"
+          >
+            <el-button size="small" type="primary" link>更新</el-button>
+          </el-upload>
           <el-button size="small" link @click="downloadFile(row)">下载</el-button>
           <el-button v-if="row.status === 'failed'" size="small" @click="reprocess(row.id)">重试</el-button>
           <el-button size="small" type="danger" link @click="deleteDoc(row)">删除</el-button>
@@ -164,6 +173,32 @@ async function handleUpload({ file }) {
   }, { once: true })
 }
 
+function beforeUpdateUpload(file, row) {
+  const ext = file.name.split('.').pop()?.toLowerCase() || ''
+  if (ext !== row.file_type) {
+    ElMessage.error(`更新文件类型必须保持为 ${row.file_type}`)
+    return false
+  }
+  return beforeUpload(file)
+}
+
+async function handleUpdateUpload({ file }, row) {
+  const formData = new FormData()
+  formData.append('file', file)
+  if (row.tags) formData.append('tags', row.tags)
+
+  try {
+    const res = await docsApi.updateFile(row.id, formData)
+    const updated = res.data
+    const idx = docList.value.findIndex(d => d.id === row.id)
+    if (idx >= 0 && updated) docList.value[idx] = updated
+    ElMessage.success(res.message || '文档更新已提交')
+    loadDocs()
+  } catch (e) {
+    ElMessage.error(e.detail || e.message || '文档更新失败')
+  }
+}
+
 async function deleteDoc(row) {
   await ElMessageBox.confirm(`确定删除文档「${row.filename}」？`, '警告', { type: 'warning' })
   await docsApi.delete(row.id)
@@ -215,6 +250,7 @@ onBeforeUnmount(() => clearInterval(pollTimer))
 .docs-page { padding: 20px; }
 .toolbar { display: flex; gap: 12px; margin-bottom: 16px; align-items: center; flex-wrap: wrap; }
 .upload-hint { font-size: 12px; color: #909399; }
+.inline-upload { display: inline-block; margin: 0 4px; vertical-align: middle; }
 .pagination { margin-top: 16px; justify-content: flex-end; display: flex; }
 .preview-container { text-align: center; }
 .preview-image { max-width: 100%; max-height: 70vh; border-radius: 8px; object-fit: contain; }

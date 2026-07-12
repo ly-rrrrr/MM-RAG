@@ -119,6 +119,101 @@ async def upload_document(
     return Resp(data=DocumentOut.model_validate(doc), message="文件上传成功，正在后台处理")
 
 
+@router.put("/{doc_id}/file", response_model=Resp)
+async def update_document_file(
+    doc_id: int,
+    tags: Optional[str] = Form(None, description="文档标签，逗号分隔"),
+    file: UploadFile = File(..., description="更新后的文档文件"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("kb_manage")),
+):
+    """替换已有文档文件，并触发增量索引热更新。"""
+    doc = await _get_doc_or_404(doc_id, db)
+
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == doc.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    if kb.owner_id != current_user.id and not current_user.is_admin:
+        from app.api.deps import get_user_kb_ids
+        user_kb_ids = await get_user_kb_ids(db, current_user)
+        if kb.id not in user_kb_ids:
+            raise HTTPException(status_code=403, detail="无权更新该文档")
+
+    ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
+    if ext != doc.file_type:
+        raise HTTPException(status_code=400, detail=f"更新文件类型必须保持为 {doc.file_type}")
+    if ext in ALLOWED_AUDIO_TYPES:
+        raise HTTPException(status_code=400, detail="音频文档暂不支持增量更新，请删除后重新上传")
+    if ext not in ALLOWED_TYPES and ext not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型: {ext}")
+
+    content = await file.read()
+    content_size = len(content)
+    file_hash = hashlib.sha256(content).hexdigest()
+    if file_hash == doc.file_hash and doc.status == DocumentStatus.completed:
+        return Resp(data=DocumentOut.model_validate(doc), message="文档内容未变化，已跳过更新")
+
+    same_hash_result = await db.execute(
+        select(Document).where(
+            Document.kb_id == doc.kb_id,
+            Document.file_hash == file_hash,
+            Document.id != doc.id,
+            Document.status.in_([DocumentStatus.processing, DocumentStatus.completed]),
+        )
+    )
+    if same_hash_result.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="知识库内已存在相同内容的其他文档")
+
+    name_result = await db.execute(
+        select(Document).where(
+            Document.kb_id == doc.kb_id,
+            Document.filename == file.filename,
+            Document.id != doc.id,
+        )
+    )
+    if name_result.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"知识库内已存在同名文件「{file.filename}」")
+
+    is_image = ext in ALLOWED_IMAGE_TYPES
+    if is_image:
+        if content_size > settings.MAX_IMAGE_SIZE_MB * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"图片超过 {settings.MAX_IMAGE_SIZE_MB}MB 限制")
+    else:
+        if content_size > settings.MAX_FILE_SIZE_MB * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"文件超过 {settings.MAX_FILE_SIZE_MB}MB 限制")
+
+    save_dir = os.path.join(settings.UPLOAD_DIR, str(doc.kb_id))
+    os.makedirs(save_dir, exist_ok=True)
+    unique_name = f"{uuid.uuid4().hex}_{file.filename}"
+    file_path = os.path.join(save_dir, unique_name)
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    old_path = doc.file_path
+    doc.filename = file.filename
+    doc.file_path = file_path
+    doc.file_size = content_size
+    doc.file_hash = file_hash
+    doc.tags = tags if tags is not None else doc.tags
+    doc.status = DocumentStatus.processing
+    doc.error_msg = None
+    doc.parser_version = "parser-v1"
+    doc.chunk_strategy = settings.CHUNK_STRATEGY
+    doc.pipeline_version = settings.PIPELINE_VERSION
+    await db.commit()
+    await db.refresh(doc)
+
+    if old_path and old_path != file_path and os.path.exists(old_path):
+        try:
+            os.remove(old_path)
+        except OSError as exc:
+            logger.warning(f"旧文档文件删除失败: {old_path} | {exc}")
+
+    asyncio.create_task(DocumentService.process_document(doc.id, incremental=True))
+    return Resp(data=DocumentOut.model_validate(doc), message="文档更新已提交，正在后台进行增量索引")
+
+
 @router.get("", response_model=PageResp)
 async def list_documents(
     kb_id: int,

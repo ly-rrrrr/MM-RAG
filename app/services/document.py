@@ -98,7 +98,242 @@ def _chunk_markdown(text: str) -> list:
     return result
 
 
-def _sync_process_doc(doc_id: int):
+def _clear_doc_index(session, doc):
+    """删除指定文档的旧 chunk 记录和 Chroma 向量，作为全量重建兜底。"""
+    old_chunks = session.execute(
+        select(DocumentChunk).where(DocumentChunk.doc_id == doc.id)
+    ).scalars().all()
+    chroma_ids = [c.chroma_id for c in old_chunks if c.chunk_level != "parent" and c.chroma_id]
+    if chroma_ids:
+        VectorStore.delete_by_ids(doc.kb_id, chroma_ids)
+    for chunk in old_chunks:
+        session.delete(chunk)
+    session.flush()
+
+
+def _write_parent_child_index(session, doc, parent_chunks, child_chunks):
+    """写入一组全新的 parent-child chunk；仅 child 进入向量库。"""
+    import uuid as _uuid
+
+    texts = [c.content for c in child_chunks]
+    embeddings = EmbeddingService.embed_texts(texts)
+
+    parent_id_map = {}
+    for parent in parent_chunks:
+        parent_row = DocumentChunk(
+            doc_id=doc.id,
+            kb_id=doc.kb_id,
+            chroma_id=f"doc{doc.id}_parent{parent.chunk_index}_{_uuid.uuid4().hex[:8]}",
+            content=parent.content,
+            chunk_index=parent.chunk_index,
+            page_num=parent.page_num,
+            token_count=len(parent.content),
+            parent_id=None,
+            chunk_level="parent",
+            chunk_hash=parent.chunk_hash,
+            source_type=parent.source_type,
+            pipeline_version=settings.PIPELINE_VERSION,
+            embedding_model=settings.EMBEDDING_MODEL,
+        )
+        session.add(parent_row)
+        session.flush()
+        parent_id_map[parent.chunk_index] = parent_row.id
+
+    chroma_ids = []
+    chroma_metadatas = []
+    for i, (chunk, embedding) in enumerate(zip(child_chunks, embeddings)):
+        chroma_id = f"doc{doc.id}_child{i}_{_uuid.uuid4().hex[:8]}"
+        parent_id = parent_id_map.get(chunk.parent_index)
+        chroma_ids.append(chroma_id)
+        metadata = {
+            "doc_id": doc.id,
+            "kb_id": doc.kb_id,
+            "filename": doc.filename,
+            "file_type": doc.file_type,
+            "page_num": chunk.page_num or 0,
+            "chunk_index": i,
+            "source_type": chunk.source_type,
+            "chunk_level": "child",
+            "parent_id": parent_id or 0,
+            "chunk_hash": chunk.chunk_hash,
+            "tags": doc.tags or "",
+        }
+        metadata.update({k: v for k, v in chunk.metadata.items() if v})
+        chroma_metadatas.append(metadata)
+        session.add(DocumentChunk(
+            doc_id=doc.id,
+            kb_id=doc.kb_id,
+            chroma_id=chroma_id,
+            content=chunk.content,
+            chunk_index=i,
+            page_num=chunk.page_num,
+            token_count=len(chunk.content),
+            parent_id=parent_id,
+            chunk_level="child",
+            chunk_hash=chunk.chunk_hash,
+            source_type=chunk.source_type,
+            pipeline_version=settings.PIPELINE_VERSION,
+            embedding_model=settings.EMBEDDING_MODEL,
+        ))
+
+    if chroma_ids:
+        VectorStore.add_documents(
+            kb_id=doc.kb_id,
+            ids=chroma_ids,
+            embeddings=embeddings,
+            documents=texts,
+            metadatas=chroma_metadatas,
+        )
+    return len(child_chunks)
+
+
+def _write_incremental_parent_child_index(session, doc, parent_chunks, child_chunks):
+    """parent-child 模式下的索引层增量热更新。"""
+    import uuid as _uuid
+    from collections import defaultdict, deque
+    from app.services.incremental_index import plan_parent_hash_diff
+
+    old_parents = session.execute(
+        select(DocumentChunk)
+        .where(DocumentChunk.doc_id == doc.id)
+        .where(DocumentChunk.chunk_level == "parent")
+    ).scalars().all()
+
+    if not old_parents:
+        return _write_parent_child_index(session, doc, parent_chunks, child_chunks)
+
+    plan = plan_parent_hash_diff(
+        [p.chunk_hash for p in old_parents],
+        [p.chunk_hash for p in parent_chunks],
+    )
+    if not plan.has_changes:
+        child_count = len(session.execute(
+            select(DocumentChunk)
+            .where(DocumentChunk.doc_id == doc.id)
+            .where(DocumentChunk.chunk_level == "child")
+        ).scalars().all())
+        logger.info(f"[incremental] 文档 [{doc.id}] parent_hash 未变化，跳过向量更新")
+        return child_count
+
+    reusable_by_hash = defaultdict(deque)
+    removed_by_hash = defaultdict(int)
+    for chunk_hash in plan.removed_hashes:
+        removed_by_hash[chunk_hash] += 1
+
+    parents_to_remove = []
+    for parent in old_parents:
+        if removed_by_hash[parent.chunk_hash] > 0:
+            parents_to_remove.append(parent)
+            removed_by_hash[parent.chunk_hash] -= 1
+        else:
+            reusable_by_hash[parent.chunk_hash].append(parent)
+
+    remove_parent_ids = [p.id for p in parents_to_remove]
+    if remove_parent_ids:
+        old_children = session.execute(
+            select(DocumentChunk).where(DocumentChunk.parent_id.in_(remove_parent_ids))
+        ).scalars().all()
+        VectorStore.delete_by_ids(doc.kb_id, [c.chroma_id for c in old_children if c.chroma_id])
+        for child in old_children:
+            session.delete(child)
+        for parent in parents_to_remove:
+            session.delete(parent)
+        session.flush()
+
+    parent_id_map = {}
+    added_parent_indexes = set()
+    for parent in parent_chunks:
+        reusable = reusable_by_hash[parent.chunk_hash]
+        if reusable:
+            parent_row = reusable.popleft()
+            parent_row.chunk_index = parent.chunk_index
+            parent_row.page_num = parent.page_num
+            parent_row.source_type = parent.source_type
+            parent_id_map[parent.chunk_index] = parent_row.id
+            continue
+
+        parent_row = DocumentChunk(
+            doc_id=doc.id,
+            kb_id=doc.kb_id,
+            chroma_id=f"doc{doc.id}_parent{parent.chunk_index}_{_uuid.uuid4().hex[:8]}",
+            content=parent.content,
+            chunk_index=parent.chunk_index,
+            page_num=parent.page_num,
+            token_count=len(parent.content),
+            parent_id=None,
+            chunk_level="parent",
+            chunk_hash=parent.chunk_hash,
+            source_type=parent.source_type,
+            pipeline_version=settings.PIPELINE_VERSION,
+            embedding_model=settings.EMBEDDING_MODEL,
+        )
+        session.add(parent_row)
+        session.flush()
+        parent_id_map[parent.chunk_index] = parent_row.id
+        added_parent_indexes.add(parent.chunk_index)
+
+    new_children = [c for c in child_chunks if c.parent_index in added_parent_indexes]
+    if new_children:
+        texts = [c.content for c in new_children]
+        embeddings = EmbeddingService.embed_texts(texts)
+        chroma_ids = []
+        chroma_metadatas = []
+        for chunk, embedding in zip(new_children, embeddings):
+            chroma_id = f"doc{doc.id}_child{chunk.chunk_index}_{_uuid.uuid4().hex[:8]}"
+            parent_id = parent_id_map.get(chunk.parent_index)
+            chroma_ids.append(chroma_id)
+            metadata = {
+                "doc_id": doc.id,
+                "kb_id": doc.kb_id,
+                "filename": doc.filename,
+                "file_type": doc.file_type,
+                "page_num": chunk.page_num or 0,
+                "chunk_index": chunk.chunk_index,
+                "source_type": chunk.source_type,
+                "chunk_level": "child",
+                "parent_id": parent_id or 0,
+                "chunk_hash": chunk.chunk_hash,
+                "tags": doc.tags or "",
+            }
+            metadata.update({k: v for k, v in chunk.metadata.items() if v})
+            chroma_metadatas.append(metadata)
+            session.add(DocumentChunk(
+                doc_id=doc.id,
+                kb_id=doc.kb_id,
+                chroma_id=chroma_id,
+                content=chunk.content,
+                chunk_index=chunk.chunk_index,
+                page_num=chunk.page_num,
+                token_count=len(chunk.content),
+                parent_id=parent_id,
+                chunk_level="child",
+                chunk_hash=chunk.chunk_hash,
+                source_type=chunk.source_type,
+                pipeline_version=settings.PIPELINE_VERSION,
+                embedding_model=settings.EMBEDDING_MODEL,
+            ))
+
+        VectorStore.add_documents(
+            kb_id=doc.kb_id,
+            ids=chroma_ids,
+            embeddings=embeddings,
+            documents=texts,
+            metadatas=chroma_metadatas,
+        )
+
+    child_count = len(session.execute(
+        select(DocumentChunk)
+        .where(DocumentChunk.doc_id == doc.id)
+        .where(DocumentChunk.chunk_level == "child")
+    ).scalars().all())
+    logger.info(
+        f"[incremental] 文档 [{doc.id}] 热更新完成，reuse={len(plan.reused_hashes)} "
+        f"remove={len(plan.removed_hashes)} add={len(plan.added_hashes)}"
+    )
+    return child_count
+
+
+def _sync_process_doc(doc_id: int, incremental: bool = False):
     """
     同步函数，运行在线程池中，执行文档解析 → 分块 → 向量化 → ChromaDB 写入。
     完成后返回 (True, chunk_count) 或 (False, error_msg)。
@@ -139,6 +374,21 @@ def _sync_process_doc(doc_id: int):
             f"[线程池] 文档 [{doc_id}] 分块完成，parent={len(parent_chunks)} child={len(child_chunks)} "
             f"strategy={settings.CHUNK_STRATEGY}"
         )
+
+        if incremental and settings.CHUNK_STRATEGY == "parent_child":
+            chunk_count = _write_incremental_parent_child_index(session, doc, parent_chunks, child_chunks)
+            doc.file_hash = doc.file_hash or sha256_file(doc.file_path)
+            doc.parser_version = "parser-v1"
+            doc.chunk_strategy = settings.CHUNK_STRATEGY
+            doc.pipeline_version = settings.PIPELINE_VERSION
+            doc.status = DocumentStatus.completed
+            doc.chunk_count = chunk_count
+            session.commit()
+            logger.info(f"[incremental] 文档 [{doc_id}] 增量处理完成，chunk_count={chunk_count}")
+            return True, chunk_count
+
+        if incremental:
+            _clear_doc_index(session, doc)
 
         # 3. 向量化：只对子 chunk 计算 embedding，parent chunk 仅作为生成上下文存储
         texts = [c.content for c in child_chunks]
@@ -231,7 +481,7 @@ def _sync_process_doc(doc_id: int):
         kb = session.execute(
             select(KnowledgeBase).where(KnowledgeBase.id == doc.kb_id)
         ).scalar_one_or_none()
-        if kb:
+        if kb and not incremental:
             kb.doc_count = (kb.doc_count or 0) + 1
 
         session.commit()
@@ -451,7 +701,7 @@ class DocumentService:
         return cfg
 
     @staticmethod
-    async def process_document(doc_id: int):
+    async def process_document(doc_id: int, incremental: bool = False):
         """
         文档处理入口（async，供 asyncio.create_task 调用）。
         流程：查询文档信息 → 路由到线程池执行 CPU 密集型任务。
@@ -510,7 +760,7 @@ class DocumentService:
                 await _mark_failed_async(doc_id, str(e))
         else:
             try:
-                await loop.run_in_executor(pool, _sync_process_doc, doc_id)
+                await loop.run_in_executor(pool, _sync_process_doc, doc_id, incremental)
                 VectorStore._client = None
                 VectorStore.get_client()
                 await _invalidate_bm25_cache(kb_id)
